@@ -11,7 +11,7 @@
 
 #include <Arduino.h>
 
-// PIN MAP
+//        PIN MAP
 struct MotorPins { uint8_t step; uint8_t dir; };
 
 const MotorPins MOTOR_PINS[5][2] = {
@@ -27,12 +27,12 @@ const char    PRE_BYTE   = 'P';       // serial: run PRE_SEQUENCE  (only accepte
 const char    START_BYTE = 'S';       // serial / button: run MAIN_SEQUENCE (only at base)
 const char    POST_BYTE  = 'Z';       // serial: run POST_SEQUENCE (only at base)
 
-// MECHANICAL CONFIG (all compile-time)
+//      MECHANICAL CONFIG (all compile-time)
 constexpr float STEPS_PER_MM[5]   = { 13.333f, 13.333f, 13.333f, 13.333f, 13.333f };
 constexpr float MAX_SPEED_MM_S[5] = { 100, 100, 100, 100, 100 };
 // Higher = shorter ramps but more stall
 // risk. Rule 3 rejects moves too short for this accel.
-constexpr float ACCEL_MM_S2[5]    = { 50, 50, 50, 50, 50 };
+constexpr float ACCEL_MM_S2[5]    = { 150, 150, 150, 150, 150 };
 
 // Manual jog (serial 'J' command): cruise speed and per-command distance cap.
 // Jogs use ACCEL_MM_S2 for their ramps and never change the tracked position.
@@ -48,3 +48,33 @@ const int8_t DIR_SIGN[5][2] = {
   { -1, -1 },
   { 1, -1 },
 };
+
+
+
+
+// TIMER / ISR CONFIG
+// Max achievable step rate per axis is ISR_FREQ_HZ / 2.
+constexpr uint32_t ISR_FREQ_HZ = 10000; // 100us tick -> 5kHz max step rate/axis
+
+// ---------------------------------------------------------------------
+// 4. DERIVED HELPERS + CONFIG SANITY CHECKS (compile-time; C++11 constexpr)
+// ---------------------------------------------------------------------
+constexpr int32_t toSteps(float mm, int ax) {
+  return (int32_t)(mm * STEPS_PER_MM[ax] + (mm >= 0 ? 0.5f : -0.5f));
+}
+constexpr int32_t absI(int32_t x) { return x < 0 ? -x : x; }
+constexpr float   minF(float a, float b) { return a < b ? a : b; }
+constexpr float   vLimitSteps(int ax) {
+  return minF(MAX_SPEED_MM_S[ax] * STEPS_PER_MM[ax], ISR_FREQ_HZ / 2.0f);
+}
+
+constexpr bool cfgOk(int a) {
+  return a >= 5 ? true : (STEPS_PER_MM[a] > 0 && MAX_SPEED_MM_S[a] > 0 && ACCEL_MM_S2[a] > 0 && cfgOk(a + 1));
+}
+static_assert(cfgOk(0), "STEPS_PER_MM, MAX_SPEED_MM_S and ACCEL_MM_S2 must all be > 0");
+
+constexpr bool jogOk(int a) {
+  return a >= 5 ? true : (JOG_SPEED_MM_S * STEPS_PER_MM[a] <= vLimitSteps(a) && jogOk(a + 1));
+}
+static_assert(JOG_SPEED_MM_S > 0 && JOG_MAX_MM > 0, "JOG_SPEED_MM_S and JOG_MAX_MM must be > 0");
+static_assert(jogOk(0), "JOG_SPEED_MM_S exceeds MAX_SPEED_MM_S or the ISR step-rate limit on some axis");

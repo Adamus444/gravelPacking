@@ -16,17 +16,19 @@
 constexpr float TIME_MULT = 1.0f;
 static_assert(TIME_MULT > 0, "TIME_MULT must be > 0");
  
+
+
 constexpr uint32_t scaleMs(float t) { return (uint32_t)(t * TIME_MULT + 0.5f); }
- 
-
-
 enum AxisId { A = 0, B = 1, C = 2, D = 3, E = 4 };
 
 struct Move {
-  uint32_t start_ms;   // motion begins, ms after this sequence's trigger
-  uint32_t end_ms;     // motion ends (axis is at pos_mm), ms after trigger
+  uint32_t start_ms;   // motion begins, ms after this sequence's trigger (already scaled)
+  uint32_t end_ms;     // motion ends (axis is at pos_mm), ms after trigger (already scaled)
   AxisId   axis;
   float    pos_mm;     // ABSOLUTE target position, 0 = power-up position
+
+  constexpr Move(float start, float end, AxisId a, float pos)
+    : start_ms(scaleMs(start)), end_ms(scaleMs(end)), axis(a), pos_mm(pos) {}
 };
 
 // PRE: power-up (0) -> base. The base is whatever this leaves each axis at.
@@ -40,18 +42,18 @@ constexpr Move PRE_SEQUENCE[] = {
 // MAIN: starts at base, must end at base (rule 4) so it can repeat.
 constexpr Move MAIN_SEQUENCE[] = {
     { 0000, 6000, A,  270 },
-    { (uint32_t)(7000*TIME_MULT),  (uint32_t)(13000*mult), A,  0 },
+    { 7000, 13000, A,  0 },
     
-    { (uint32_t)(8000*mult), (uint32_t)(9000*mult), B, -1},
-    { (uint32_t)(8000*mult), (uint32_t)(9000*mult), C, -1},
+    { 8000, 9000, B, -1},
+    { 8000, 9000, C, -1},
     
-    { (uint32_t)(11000*mult), (uint32_t)(12000*mult), B, 30},
-    { (uint32_t)(11000*mult), (uint32_t)(12000*mult), C, 30},
+    { 11000, 12000, B, 30},
+    { 11000, 12000, C, 30},
 
-    { (uint32_t)(6000*mult), (uint32_t)(7000*mult), D, -4},
-    { (uint32_t)(6000*mult), (uint32_t)(7000*mult), E, 0},
-    { (uint32_t)(13000*mult), (uint32_t)(14000*mult), D, 30},
-    { (uint32_t)(13000*mult), (uint32_t)(14000*mult), E, 30},
+    { 6000, 7000, D, -4},
+    { 6000, 7000, E, 0},
+    { 13000, 14000, D, 30},
+    { 13000, 14000, E, 30},
 };
 
 // POST: base -> 0 on every axis (rule 4). Axes already at 0 need no row.
