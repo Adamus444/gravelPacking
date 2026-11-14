@@ -7,6 +7,8 @@
  *    at start_ms." Positions are ABSOLUTE (0 = power-up position). Times are
  *    ms from that sequence's own trigger. Speed is derived from distance and
  *    duration. Axes not mentioned hold position.
+ *   A row   { start_ms, HOME_DE }   homes E against D mid-sequence (see
+ *   doc/sequence_homing.md).
 */
 #include <Arduino.h>
 
@@ -19,16 +21,28 @@ static_assert(TIME_MULT > 0, "TIME_MULT must be > 0");
 
 
 constexpr uint32_t scaleMs(float t) { return (uint32_t)(t * TIME_MULT + 0.5f); }
-enum AxisId { A = 0, B = 1, C = 2, D = 3, E = 4 };
+// HOME_NONE is internal: the "axis" of a HOME row (it belongs to no single axis).
+enum AxisId { A = 0, B = 1, C = 2, D = 3, E = 4, HOME_NONE = 5 };
+
+// HOME_DE: use in place of the target position to insert a homing step, e.g.
+//     { 7000, HOME_DE },
+// At that time E is jogged (like serial 'R') until both E switches close, with D
+// held still; the zero of E shifts to that point. No end time and no position:
+// the duration depends on where the switches are. See doc/sequence_homing.md.
+struct HomeTag {};
+constexpr HomeTag HOME_DE = {};
 
 struct Move {
   uint32_t start_ms;   // motion begins, ms after this sequence's trigger (already scaled)
   uint32_t end_ms;     // motion ends (axis is at pos_mm), ms after trigger (already scaled)
   AxisId   axis;
   float    pos_mm;     // ABSOLUTE target position, 0 = power-up position
+  bool     is_home;    // HOME row: start_ms is when homing begins; end_ms/pos_mm unused
 
   constexpr Move(float start, float end, AxisId a, float pos)
-    : start_ms(scaleMs(start)), end_ms(scaleMs(end)), axis(a), pos_mm(pos) {}
+    : start_ms(scaleMs(start)), end_ms(scaleMs(end)), axis(a), pos_mm(pos), is_home(false) {}
+  constexpr Move(float start, HomeTag)
+    : start_ms(scaleMs(start)), end_ms(scaleMs(start)), axis(HOME_NONE), pos_mm(0), is_home(true) {}
 };
 
 // PRE: power-up (0) -> base. The base is whatever this leaves each axis at.

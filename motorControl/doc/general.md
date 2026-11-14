@@ -2,6 +2,8 @@
  Choreography sequencer (PRE / MAIN / POST), ISR-driven stepping (grbl-style).
  Arduino Mega 2560, 5 dual-motor axes (A-E) on TB6600 drivers.
 
+!!! Just modify the choreography.h and config.h. The rest is backend and should work. The math checked by itself, it will throw a comiple time error when something tries too move too fast. Jog doesnt count into memory, so effectivly you move the point zero.
+
  ---------------------------------------------------------------------
  FILE LAYOUT
  ---------------------------------------------------------------------
@@ -73,6 +75,10 @@
   Each table needs at least one row. For a no-op PRE/POST, use a
   zero-distance row, e.g. { 0, 1000, A, 0 } (a move to where it already is
   does nothing).
+
+  HOMING IN A SEQUENCE: a row `{ start_ms, HOME_DE }` homes E against D
+  mid-sequence (same motion as serial 'R'), shifting E's zero. See
+  doc/sequence_homing.md.
 
   Sequence checks (see sequence_checks.h) run at compile time; a failure
   names the row, the rule and the sequence.

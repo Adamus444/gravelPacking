@@ -25,6 +25,8 @@ static bool     jogPending = false;  // a jog was started; announce JOG DONE whe
 // E zero, so the final position is the new 0.
 // ---------------------------------------------------------------------
 static bool    homing = false;
+static bool    homeInSeq = false;                  // this homing is a HOME row of a running sequence
+static uint32_t homeRowMs = 0;                     // ... whose timeline position was this
 static uint8_t homeDone = 0;                       // bit m set = E motor m reached its switch
 static float   homeTravel[2];
 static const uint8_t HOME_AXIS_E = 4;
@@ -38,6 +40,7 @@ static bool homeSwitchHit(uint8_t m) {
 
 static void beginHoming() {
   homing = true;
+  homeInSeq = false;
   homeDone = 0;
   homeTravel[0] = homeTravel[1] = 0;
   Serial.println(F("HOME START"));
@@ -47,6 +50,12 @@ static void abortHoming(uint8_t m, const __FlashStringHelper *why) {
   homing = false;
   Serial.print(F("HOME ERR: E motor ")); Serial.print(m);
   Serial.print(' '); Serial.println(why);
+  if (homeInSeq) {                                 // never carry on with a show after a failed home
+    homeInSeq = false;
+    running = false;
+    Serial.print(F("ABORT ")); Serial.print(SEQ_NAME[curId]);
+    Serial.println(F(": homing failed, sequence stopped. E has jogged off its tracked position - re-zero by hand"));
+  }
 }
 
 // Call every loop while homing. Acts only when E is idle, so each
@@ -64,8 +73,13 @@ static void serviceHoming() {
 
   if (homeDone == 3) {
     homing = false;
-    while (Serial.available() > 0) Serial.read();  // drop commands sent mid-homing
     Serial.println(F("HOME DONE - E squared, zero set"));
+    if (homeInSeq) {                               // resume the timeline where the HOME row sat
+      homeInSeq = false;
+      sequenceStart = millis() - homeRowMs;
+    } else {
+      while (Serial.available() > 0) Serial.read();  // drop commands sent mid-homing
+    }
     return;
   }
 
@@ -232,14 +246,36 @@ void loop() {
   const Move *rows = rowsOf(curId);
   int len = lenOf(curId);
   uint32_t elapsed = millis() - sequenceStart;
+
+  // The earliest HOME row not yet run is a barrier: rows starting at or after it
+  // wait until homing is done (the compile-time checks guarantee everything
+  // earlier ends by then).
+  int homeIdx = -1;
+  for (int i = 0; i < len; i++)
+    if (!moveTriggered[i] && rows[i].is_home && (homeIdx < 0 || rows[i].start_ms < rows[homeIdx].start_ms))
+      homeIdx = i;
+  uint32_t holdFrom = (homeIdx >= 0) ? rows[homeIdx].start_ms : 0xFFFFFFFFUL;
+
   bool allArmed = true;
+  bool beforeHomeArmed = true;
   for (int i = 0; i < len; i++) {
     if (moveTriggered[i]) continue;
     allArmed = false;
+    if (rows[i].is_home || rows[i].start_ms >= holdFrom) continue;
     if (elapsed >= rows[i].start_ms &&
         startAxisMove(rows[i].axis, rows[i].pos_mm, rows[i].end_ms - rows[i].start_ms)) {
       moveTriggered[i] = true;
+    } else {
+      beforeHomeArmed = false;
     }
+  }
+
+  if (homeIdx >= 0 && elapsed >= holdFrom && beforeHomeArmed && !anyAxisActive()) {
+    moveTriggered[homeIdx] = true;
+    homeRowMs = holdFrom;
+    beginHoming();
+    homeInSeq = true;                              // after beginHoming(), which clears it
+    return;
   }
 
   // Finished: every move armed and every axis has stopped.

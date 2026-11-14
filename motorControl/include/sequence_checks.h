@@ -23,6 +23,10 @@
  *   4. End positions: MAIN must end every axis where MAIN started it
  *      (= base), so it can repeat. POST must end every axis at 0 mm.
  *      (PRE has no end rule.)
+ *   5. HOME rows ({ start_ms, HOME_DE }) are a barrier: every other row that
+ *      starts before it must also END by its start_ms (nothing may still be
+ *      moving when homing begins). HOME rows are exempt from rules 1 and 3
+ *      (no end time, no distance) and don't affect any axis's tracked position.
  * Config sanity checks (positive STEPS_PER_MM etc.) live in config.h.
  * Needs C++11 constexpr (Arduino AVR default). The recursion depth limit
  * (-fconstexpr-depth, default 512) caps a table at roughly 200 rows;
@@ -65,12 +69,15 @@ constexpr bool feasible(float D, float T, float A, float vlim) {
   return (T * T * A >= 4 * D) && (vlim >= A * T / 2 || vlim * vlim - A * T * vlim + A * D <= 0);
 }
 
-constexpr bool rule1(int id, int i) { return rowsOf(id)[i].end_ms > rowsOf(id)[i].start_ms; }
+constexpr bool rule1(int id, int i) {
+  return rowsOf(id)[i].is_home || rowsOf(id)[i].end_ms > rowsOf(id)[i].start_ms;
+}
 constexpr bool rule2(int id, int i) {
   return prevRow(id, i) < 0 || rowsOf(id)[i].start_ms >= rowsOf(id)[prevRow(id, i)].end_ms;
 }
 constexpr bool rule3(int id, int i) {
-  return feasible((float)absI(toSteps(rowsOf(id)[i].pos_mm, rowsOf(id)[i].axis) - startSteps(id, i)),
+  return rowsOf(id)[i].is_home ||
+         feasible((float)absI(toSteps(rowsOf(id)[i].pos_mm, rowsOf(id)[i].axis) - startSteps(id, i)),
                   (rowsOf(id)[i].end_ms - rowsOf(id)[i].start_ms) * 0.001f,
                   ACCEL_MM_S2[rowsOf(id)[i].axis] * STEPS_PER_MM[rowsOf(id)[i].axis],
                   vLimitSteps(rowsOf(id)[i].axis));
@@ -81,10 +88,19 @@ constexpr bool rule4(int id, int ax) {
        : id == 1 ? endSteps(1, ax) == baseSteps(1, ax)
                  : endSteps(2, ax) == 0;
 }
-constexpr bool rowOk(int rule, int id, int i) {
-  return rule == 1 ? rule1(id, i) : rule == 2 ? rule2(id, i) : rule3(id, i);
+// HOME row i: every row j (from j down to 0) that starts before it also ends by its start
+constexpr bool homeBarrierOk(int id, int i, int j) {
+  return j < 0 ? true
+       : ((rowsOf(id)[j].start_ms >= rowsOf(id)[i].start_ms || rowsOf(id)[j].end_ms <= rowsOf(id)[i].start_ms)
+          && homeBarrierOk(id, i, j - 1));
 }
-// first row of sequence id breaking rule 1-3, or -1
+constexpr bool rule5(int id, int i) {
+  return !rowsOf(id)[i].is_home || homeBarrierOk(id, i, lenOf(id) - 1);
+}
+constexpr bool rowOk(int rule, int id, int i) {
+  return rule == 1 ? rule1(id, i) : rule == 2 ? rule2(id, i) : rule == 3 ? rule3(id, i) : rule5(id, i);
+}
+// first row of sequence id breaking rule 1, 2, 3 or 5, or -1
 constexpr int firstBadRow(int id, int rule, int i) {
   return i >= lenOf(id) ? -1 : (rowOk(rule, id, i) ? firstBadRow(id, rule, i + 1) : i);
 }
@@ -99,6 +115,7 @@ template <int Index, int Rule, int Seq> struct SeqError {
   static_assert(Index < 0 || Rule != 1, "SEQUENCE rule 1: end_ms must be greater than start_ms (see <row, rule, seq> in the instantiation line; seq 0=PRE 1=MAIN 2=POST)");
   static_assert(Index < 0 || Rule != 2, "SEQUENCE rule 2: same-axis rows overlap or are out of order (see <row, rule, seq>; seq 0=PRE 1=MAIN 2=POST)");
   static_assert(Index < 0 || Rule != 3, "SEQUENCE rule 3: move too fast/short for ACCEL_MM_S2, MAX_SPEED_MM_S or ISR rate - lengthen it (see <row, rule, seq>; seq 0=PRE 1=MAIN 2=POST)");
+  static_assert(Index < 0 || Rule != 5, "SEQUENCE rule 5: a row starts before this HOME row but ends after it - nothing may still be moving when homing starts (see <row, rule, seq>; row = the HOME row; seq 0=PRE 1=MAIN 2=POST)");
   static_assert(Index < 0 || Rule != 4 || Seq != 1, "SEQUENCE rule 4: MAIN_SEQUENCE must end this axis (index = axis 0-4) where it started, i.e. at the PRE end position, so it can repeat");
   static_assert(Index < 0 || Rule != 4 || Seq != 2, "SEQUENCE rule 4: POST_SEQUENCE must end this axis (index = axis 0-4) at 0 mm");
 };
@@ -106,6 +123,7 @@ template <int Index, int Rule, int Seq> struct SeqError {
   static_assert(sizeof(SeqError<firstBadRow(id, 1, 0), 1, id>) > 0, "rule 1 failed"); \
   static_assert(sizeof(SeqError<firstBadRow(id, 2, 0), 2, id>) > 0, "rule 2 failed"); \
   static_assert(sizeof(SeqError<firstBadRow(id, 3, 0), 3, id>) > 0, "rule 3 failed"); \
+  static_assert(sizeof(SeqError<firstBadRow(id, 5, 0), 5, id>) > 0, "rule 5 failed"); \
   static_assert(sizeof(SeqError<firstBadAxis(id, 0),   4, id>) > 0, "rule 4 failed")
 SEQ_CHECK(0);
 SEQ_CHECK(1);
