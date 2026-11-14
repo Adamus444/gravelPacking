@@ -55,7 +55,7 @@ const int8_t DIR_SIGN[5][2] = {
 
 // TIMER / ISR CONFIG
 // Max achievable step rate per axis is ISR_FREQ_HZ / 2.
-constexpr uint32_t ISR_FREQ_HZ = 5000; // 100us tick -> 5kHz max step rate/axis
+constexpr uint32_t ISR_FREQ_HZ = 5000; // 50us tick -> 2.5kHz max step rate/axis
 
 // ---------------------------------------------------------------------
 // 4. DERIVED HELPERS + CONFIG SANITY CHECKS (compile-time; C++11 constexpr)
