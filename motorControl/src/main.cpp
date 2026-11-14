@@ -19,6 +19,73 @@ static const char* const SEQ_NAME[3] = { "PRE", "MAIN", "POST" };
 static bool     jogPending = false;  // a jog was started; announce JOG DONE when it ends
 
 // ---------------------------------------------------------------------
+// Re-zero / squaring: D stays put. E's two motors advance in small
+// increments towards their switches; a motor that hits its switch stops,
+// the other keeps going until its own switch closes. The jogs shift the
+// E zero, so the final position is the new 0.
+// ---------------------------------------------------------------------
+static bool    homing = false;
+static uint8_t homeDone = 0;                       // bit m set = E motor m reached its switch
+static float   homeTravel[2];
+static const uint8_t HOME_AXIS_E = 4;
+static const uint8_t HOME_PIN[2] = { HOME_E0_PIN, HOME_E1_PIN };
+
+static bool homeSwitchHit(uint8_t m) {
+  if (digitalRead(HOME_PIN[m]) != LOW) return false;
+  delay(2);                                        // crude debounce: must still be closed
+  return digitalRead(HOME_PIN[m]) == LOW;
+}
+
+static void beginHoming() {
+  homing = true;
+  homeDone = 0;
+  homeTravel[0] = homeTravel[1] = 0;
+  Serial.println(F("HOME START"));
+}
+
+static void abortHoming(uint8_t m, const __FlashStringHelper *why) {
+  homing = false;
+  Serial.print(F("HOME ERR: E motor ")); Serial.print(m);
+  Serial.print(' '); Serial.println(why);
+}
+
+// Call every loop while homing. Acts only when E is idle, so each
+// increment finishes before the switches are read again.
+static void serviceHoming() {
+  if (anyAxisActive()) return;
+
+  for (uint8_t m = 0; m < 2; m++) {
+    if (homeDone & (1 << m)) continue;
+    if (homeSwitchHit(m)) {
+      homeDone |= (1 << m);
+      Serial.print(F("HOME E")); Serial.print(m); Serial.println(F(" switch hit"));
+    }
+  }
+
+  if (homeDone == 3) {
+    homing = false;
+    while (Serial.available() > 0) Serial.read();  // drop commands sent mid-homing
+    Serial.println(F("HOME DONE - E squared, zero set"));
+    return;
+  }
+
+  uint8_t mask = (~homeDone) & 3;                  // motors still travelling
+  for (uint8_t m = 0; m < 2; m++) {
+    if ((mask & (1 << m)) && homeTravel[m] >= HOME_MAX_MM) {
+      abortHoming(m, F("switch not found (max travel reached)"));
+      return;
+    }
+  }
+  int32_t steps;
+  if (!jogAxis(HOME_AXIS_E, mask, HOME_DIR_E * HOME_STEP_MM, steps)) {
+    abortHoming(0, F("axis busy"));
+    return;
+  }
+  for (uint8_t m = 0; m < 2; m++)
+    if (mask & (1 << m)) homeTravel[m] += HOME_STEP_MM;
+}
+
+// ---------------------------------------------------------------------
 // Jog line: parse the text after 'J': "<axis A-E><motor 0-2><signed mm>",
 // e.g. "A0 5", "b1-2.5".
 // ---------------------------------------------------------------------
@@ -92,11 +159,15 @@ static void beginSequence(int id) {
 void setup() {
   Serial.begin(115200);
   pinMode(START_BUTTON_PIN, INPUT_PULLUP);
+  pinMode(HOME_E0_PIN, INPUT_PULLUP);
+  pinMode(HOME_E1_PIN, INPUT_PULLUP);
   stepperInit();
   for (int i = 0; i < MAX_LEN; i++) moveTriggered[i] = false;
 }
 
 void loop() {
+  if (homing) { serviceHoming(); return; }
+
   if (!running) {
     // --- jog line collection (after a 'J'), serial only ---
     static bool     jogCollecting = false;
@@ -133,6 +204,12 @@ void loop() {
       jogCollecting = true;
       jogLen = 0;
       jogLastRx = millis();
+      return;
+    }
+    if (c == HOME_BYTE || c == 'r') {
+      if (anyAxisActive())  Serial.println(F("IGNORED R: a jog is still moving"));
+      else if (atBase)      Serial.println(F("IGNORED R: at base, send Z first"));
+      else                  beginHoming();
       return;
     }
     if ((c == PRE_BYTE || c == START_BYTE || c == POST_BYTE) && anyAxisActive()) {

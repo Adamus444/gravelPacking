@@ -26,6 +26,7 @@ const uint8_t START_BUTTON_PIN = 2;   // wired to GND, uses INPUT_PULLUP
 const char    PRE_BYTE   = 'P';       // serial: run PRE_SEQUENCE  (only accepted at 0)
 const char    START_BYTE = 'S';       // serial / button: run MAIN_SEQUENCE (only at base)
 const char    POST_BYTE  = 'Z';       // serial: run POST_SEQUENCE (only at base)
+const char    HOME_BYTE  = 'R';       // serial: rezero, go to switches on D and E. only accepted at 0
 
 //      MECHANICAL CONFIG (all compile-time)
 constexpr float STEPS_PER_MM[5]   = { 13.333f, 13.333f, 13.333f, 13.333f, 13.333f };
@@ -54,7 +55,7 @@ const int8_t DIR_SIGN[5][2] = {
 
 // TIMER / ISR CONFIG
 // Max achievable step rate per axis is ISR_FREQ_HZ / 2.
-constexpr uint32_t ISR_FREQ_HZ = 10000; // 100us tick -> 5kHz max step rate/axis
+constexpr uint32_t ISR_FREQ_HZ = 5000; // 100us tick -> 5kHz max step rate/axis
 
 // ---------------------------------------------------------------------
 // 4. DERIVED HELPERS + CONFIG SANITY CHECKS (compile-time; C++11 constexpr)
@@ -78,3 +79,14 @@ constexpr bool jogOk(int a) {
 }
 static_assert(JOG_SPEED_MM_S > 0 && JOG_MAX_MM > 0, "JOG_SPEED_MM_S and JOG_MAX_MM must be > 0");
 static_assert(jogOk(0), "JOG_SPEED_MM_S exceeds MAX_SPEED_MM_S or the ISR step-rate limit on some axis");
+
+// Homing, rezero config
+// #ifndef HOME_BYTE
+// #define HOME_BYTE 'R'
+// #endif
+
+#define HOME_E0_PIN       18       // <-- your real pins: switch for E motor 0
+#define HOME_E1_PIN       19       //                      switch for E motor 1
+#define HOME_DIR_E        (-1)    // sign of "towards D / the switches"; swap if it runs away
+#define HOME_STEP_MM      0.2f    // increment between switch checks (= max overshoot)
+#define HOME_MAX_MM       200.0f  // per motor: give up if its switch isn't found by then
