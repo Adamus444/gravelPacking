@@ -59,9 +59,10 @@ static void abortHoming(uint8_t m, const __FlashStringHelper *why) {
 }
 
 // Call every loop while homing. Acts only when E is idle, so each
-// increment finishes before the switches are read again.
+// increment finishes before the switches are read again. Other axes (A-C) may
+// still be moving from a running sequence; they don't matter here.
 static void serviceHoming() {
-  if (anyAxisActive()) return;
+  if (axisActive(HOME_AXIS_E)) return;
 
   for (uint8_t m = 0; m < 2; m++) {
     if (homeDone & (1 << m)) continue;
@@ -248,8 +249,9 @@ void loop() {
   uint32_t elapsed = millis() - sequenceStart;
 
   // The earliest HOME row not yet run is a barrier: rows starting at or after it
-  // wait until homing is done (the compile-time checks guarantee everything
-  // earlier ends by then).
+  // wait until homing is done. Homing itself waits only for D and E to stop (the
+  // compile-time checks guarantee their earlier rows end by then); A-C moves
+  // already under way just keep running.
   int homeIdx = -1;
   for (int i = 0; i < len; i++)
     if (!moveTriggered[i] && rows[i].is_home && (homeIdx < 0 || rows[i].start_ms < rows[homeIdx].start_ms))
@@ -270,7 +272,8 @@ void loop() {
     }
   }
 
-  if (homeIdx >= 0 && elapsed >= holdFrom && beforeHomeArmed && !anyAxisActive()) {
+  if (homeIdx >= 0 && elapsed >= holdFrom && beforeHomeArmed &&
+      !axisActive(D) && !axisActive(E)) {
     moveTriggered[homeIdx] = true;
     homeRowMs = holdFrom;
     beginHoming();

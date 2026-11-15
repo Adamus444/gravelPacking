@@ -20,5 +20,8 @@ bool startAxisMove(uint8_t axis, float target_mm, uint32_t duration_ms);
 // Returns false if the axis is busy.
 bool jogAxis(uint8_t axis, uint8_t motorMask, float mm, int32_t &stepsOut);
 
+// True while `axis` is still emitting steps.
+bool axisActive(uint8_t axis);
+
 // True while any axis is still emitting steps.
 bool anyAxisActive();

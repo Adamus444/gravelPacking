@@ -267,6 +267,10 @@ bool jogAxis(uint8_t axis, uint8_t motorMask, float mm, int32_t &stepsOut) {
   return true;
 }
 
+bool axisActive(uint8_t axis) {
+  return axisState[axis].active;
+}
+
 bool anyAxisActive() {
   for (uint8_t axis = 0; axis < 5; axis++) {
     if (axisState[axis].active) return true;
