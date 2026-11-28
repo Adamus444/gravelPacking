@@ -15,7 +15,7 @@
 
 // Global time scale for ALL rows of ALL sequences.
 // Too small a value makes rule 3 (achievable move) fail to compile.
-constexpr float TIME_MULT = 1.0f;
+constexpr float TIME_MULT = 1.5f;
 static_assert(TIME_MULT > 0, "TIME_MULT must be > 0");
  
 
@@ -44,34 +44,35 @@ struct Move {
   constexpr Move(float start, HomeTag)
     : start_ms(scaleMs(start)), end_ms(scaleMs(start)), axis(HOME_NONE), pos_mm(0), is_home(true) {}
 };
+constexpr float BASE = 40;
 
 // PRE: power-up (0) -> base. The base is whatever this leaves each axis at.
 constexpr Move PRE_SEQUENCE[] = {
-  { 0, 2000, B, 30 },
-  { 0, 2000, C, 30 },
-  { 0, 2000, D, 30 },
-  { 0, 2000, E, 30 },
+  { 0, 2000, B, BASE },
+  { 0, 2000, C, BASE },
+  { 0, 2000, D, BASE },
+  { 0, 2000, E, BASE },
 };
 
 // MAIN: starts at base, must end at base (rule 4) so it can repeat.
 constexpr Move MAIN_SEQUENCE[] = {
-    // { 0000, 6000, A,  270 },
-    // { 7000, 13000, A,  0 },
+    { 0000, 5000, A,  270 },
+    { 7000, 13000, A,  0 },
     
-    // { 8000, 9000, B, -1},
-    // { 8000, 9000, C, -1},
+    { 8000, 9000, B, -1},
+    { 8000, 9000, C, -1},
     
-    // { 11000, 12000, B, 30},
-    // { 11000, 12000, C, 30},
+    { 11000, 12000, B, BASE},
+    { 11000, 12000, C, BASE},
 
-    { 4000, 5000, D, 0},
-    { 4000, 5000, E, 0},
-    { 5000, HOME_DE},
-    { 6000, 7000, D, -2},
+    { 5000, 6000, D, 0},
+    { 5000, 6000, E, 0},
+    { 6000, HOME_DE},
+    // { 6000, 7000, D, -2},
 
 
-    { 13000, 14000, D, 30},
-    { 13000, 14000, E, 30},
+    { 14000, 15000, D, BASE},
+    { 14000, 15000, E, BASE},
 };
 
 // POST: base -> 0 on every axis (rule 4). Axes already at 0 need no row.
