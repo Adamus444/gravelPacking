@@ -6,105 +6,142 @@
 #include "sequence_checks.h"   // include from this file ONLY (runs the static_asserts)
 #include "stepper.h"
 
-// ---------------------------------------------------------------------
-// Sequencer state
-// ---------------------------------------------------------------------
-static bool     moveTriggered[MAX_LEN];
-static bool     running = false;     // a sequence is in progress
-static int      curId = 0;           // which one: 0 PRE, 1 MAIN, 2 POST
-static bool     atBase = false;      // false = at 0 (power-up / after POST), true = at base
-static uint32_t sequenceStart = 0;
-static const char* const SEQ_NAME[3] = { "PRE", "MAIN", "POST" };
+#define COUNT(arr) ((uint8_t)(sizeof(arr) / sizeof((arr)[0])))
 
-static bool     jogPending = false;  // a jog was started; announce JOG DONE when it ends
+// =====================================================================
+// 1. MACHINE STATE
+// =====================================================================
+// Where the machine is, as far as the sequences are concerned.
+enum Where : uint8_t { POS_ZERO, POS_BASE, POS_LOST };
+static const char* const WHERE_NAME[3] = { "at 0", "at base", "lost after a stop (send C to go to 0)" };
+static Where where = POS_ZERO;
 
-// ---------------------------------------------------------------------
-// Re-zero / squaring: D stays put. E's two motors advance in small
-// increments towards their switches; a motor that hits its switch stops,
-// the other keeps going until its own switch closes. The jogs shift the
-// E zero, so the final position is the new 0.
-// ---------------------------------------------------------------------
-static bool    homing = false;
-static bool    homeInSeq = false;                  // this homing is a HOME row of a running sequence
-static uint32_t homeRowMs = 0;                     // ... whose timeline position was this
-static uint8_t homeDone = 0;                       // bit m set = E motor m reached its switch
-static float   homeTravel[2];
-static const uint8_t HOME_AXIS_E = 4;
-static const uint8_t HOME_PIN[2] = { HOME_E0_PIN, HOME_E1_PIN };
+// What is running right now. Only one thing at a time.
+enum Task : uint8_t { TASK_IDLE, TASK_SEQUENCE, TASK_JOG, TASK_HOME, TASK_GO_ZERO };
+static Task task = TASK_IDLE;
 
-static bool homeSwitchHit(uint8_t m) {
-  if (digitalRead(HOME_PIN[m]) != LOW) return false;
-  delay(2);                                        // crude debounce: must still be closed
-  return digitalRead(HOME_PIN[m]) == LOW;
+// A new command is refused while a task runs or an axis is still moving
+// (e.g. ramping down after X).
+static bool busy() { return task != TASK_IDLE || anyAxisActive(); }
+
+static bool ready(char cmd) {
+  if (!busy()) return true;
+  Serial.print(F("IGNORED ")); Serial.print(cmd);
+  Serial.print(F(": busy, send ")); Serial.print(STOP_BYTE); Serial.println(F(" to stop"));
+  return false;
 }
 
-static void beginHoming() {
-  homing = true;
-  homeInSeq = false;
-  homeDone = 0;
+static void ignoredWrongPlace(char cmd, Where need) {
+  Serial.print(F("IGNORED ")); Serial.print(cmd);
+  Serial.print(F(": machine is ")); Serial.print(WHERE_NAME[where]);
+  Serial.print(F(", needs to be ")); Serial.println(WHERE_NAME[need]);
+}
+
+// =====================================================================
+// 2. HOMING
+//    A loop of small jogs towards the switches. Jogs are not remembered
+//    by the stepper, so wherever it ends becomes the new zero.
+//    Used by the R command and by HOME_DE rows in the sequences.
+// =====================================================================
+struct HomeAxis { uint8_t axis; int8_t dir; };   // an axis that closes in on the switches, and which way
+
+// The sets of axes that can close in on the switches.
+static const HomeAxis SQUARE_DE[] = { { D, HOME_DIR_D }, { E, HOME_DIR_E } };   // R D: both close in
+static const HomeAxis CLAMP_E[]   = { { E, HOME_DIR_E } };                      // HOME_DE row: D stays, E closes in
+
+static const uint8_t HOME_PIN[2] = { HOME_E0_PIN, HOME_E1_PIN };
+
+static const HomeAxis *homeAxes;
+static uint8_t homeCount;
+static uint8_t homeClosed;       // bit s: the switch on side s has closed
+static float   homeTravel[2];    // mm each side has advanced so far
+
+enum HomeStatus { HOMING_RUNNING, HOMING_DONE, HOMING_FAILED };
+
+static bool switchClosed(uint8_t side) {
+  if (digitalRead(HOME_PIN[side]) != LOW) return false;
+  delay(2);                                       // debounce: must still be closed
+  return digitalRead(HOME_PIN[side]) == LOW;
+}
+
+static void homeStart(const HomeAxis *axes, uint8_t count) {
+  homeAxes = axes;
+  homeCount = count;
+  homeClosed = 0;
   homeTravel[0] = homeTravel[1] = 0;
   Serial.println(F("HOME START"));
 }
 
-static void abortHoming(uint8_t m, const __FlashStringHelper *why) {
-  homing = false;
-  Serial.print(F("HOME ERR: E motor ")); Serial.print(m);
-  Serial.print(' '); Serial.println(why);
-  if (homeInSeq) {                                 // never carry on with a show after a failed home
-    homeInSeq = false;
-    running = false;
-    Serial.print(F("ABORT ")); Serial.print(SEQ_NAME[curId]);
-    Serial.println(F(": homing failed, sequence stopped. E has jogged off its tracked position - re-zero by hand"));
+// Call every loop. Each call does one step of the loop: wait for the last jog
+// to finish, check the switches, then jog every side that is still open.
+static HomeStatus homeStep() {
+  for (uint8_t i = 0; i < homeCount; i++)
+    if (axisActive(homeAxes[i].axis)) return HOMING_RUNNING;
+
+  for (uint8_t side = 0; side < 2; side++) {
+    if ((homeClosed & (1 << side)) || !switchClosed(side)) continue;
+    homeClosed |= (1 << side);
+    Serial.print(F("HOME side ")); Serial.print(side); Serial.print(F(": switch closed after "));
+    Serial.print(homeTravel[side], 1); Serial.println(F(" mm"));
   }
+  if (homeClosed == 3) return HOMING_DONE;
+
+  uint8_t open = ~homeClosed & 3;
+  for (uint8_t side = 0; side < 2; side++) {
+    if ((open & (1 << side)) && homeTravel[side] >= HOME_MAX_MM) {
+      Serial.print(F("HOME ERR: side ")); Serial.print(side);
+      Serial.print(F(": no switch within ")); Serial.print(HOME_MAX_MM, 0);
+      Serial.println(F(" mm. The axes were jogged, the zero is no longer true"));
+      return HOMING_FAILED;
+    }
+  }
+
+  int32_t steps;
+  for (uint8_t i = 0; i < homeCount; i++)
+    jogAxis(homeAxes[i].axis, open, homeAxes[i].dir * HOME_STEP_MM, steps);
+  for (uint8_t side = 0; side < 2; side++)
+    if (open & (1 << side)) homeTravel[side] += HOME_STEP_MM;
+  return HOMING_RUNNING;
 }
 
-// Call every loop while homing. Acts only when E is idle, so each
-// increment finishes before the switches are read again. Other axes (A-C) may
-// still be moving from a running sequence; they don't matter here.
-static void serviceHoming() {
-  if (axisActive(HOME_AXIS_E)) return;
+// ---- R command: R<letter> picks what to home. Add new pairs here. ----
+struct HomeTarget { char letter; const char *name; const HomeAxis *axes; uint8_t count; };
+static const HomeTarget HOME_TARGETS[] = {
+  { 'D', "D and E", SQUARE_DE, COUNT(SQUARE_DE) },
+  { 'B', "B and C", nullptr,   0 },                // no switches on B and C yet
+};
 
-  for (uint8_t m = 0; m < 2; m++) {
-    if (homeDone & (1 << m)) continue;
-    if (homeSwitchHit(m)) {
-      homeDone |= (1 << m);
-      Serial.print(F("HOME E")); Serial.print(m); Serial.println(F(" switch hit"));
-    }
-  }
+static void homeCommand(const char *p) {
+  while (*p == ' ') p++;
+  char letter = (char)toupper((unsigned char)*p);
 
-  if (homeDone == 3) {
-    homing = false;
-    Serial.println(F("HOME DONE - E squared, zero set"));
-    if (homeInSeq) {                               // resume the timeline where the HOME row sat
-      homeInSeq = false;
-      sequenceStart = millis() - homeRowMs;
-    } else {
-      while (Serial.available() > 0) Serial.read();  // drop commands sent mid-homing
-    }
-    return;
-  }
-
-  uint8_t mask = (~homeDone) & 3;                  // motors still travelling
-  for (uint8_t m = 0; m < 2; m++) {
-    if ((mask & (1 << m)) && homeTravel[m] >= HOME_MAX_MM) {
-      abortHoming(m, F("switch not found (max travel reached)"));
+  for (const HomeTarget &t : HOME_TARGETS) {
+    if (t.letter != letter) continue;
+    if (t.count == 0) {
+      Serial.print(F("HOME ")); Serial.print(t.name); Serial.println(F(": nothing to do yet, no switches there"));
       return;
     }
-  }
-  int32_t steps;
-  if (!jogAxis(HOME_AXIS_E, mask, HOME_DIR_E * HOME_STEP_MM, steps)) {
-    abortHoming(0, F("axis busy"));
+    if (where != POS_ZERO) { ignoredWrongPlace(HOME_BYTE, POS_ZERO); return; }
+    Serial.print(F("HOME ")); Serial.println(t.name);
+    homeStart(t.axes, t.count);
+    task = TASK_HOME;
     return;
   }
-  for (uint8_t m = 0; m < 2; m++)
-    if (mask & (1 << m)) homeTravel[m] += HOME_STEP_MM;
+  Serial.println(F("HOME ERR: expected R<D|B> and Enter: RD = D and E, RB = B and C"));
 }
 
-// ---------------------------------------------------------------------
-// Jog line: parse the text after 'J': "<axis A-E><motor 0-2><signed mm>",
-// e.g. "A0 5", "b1-2.5".
-// ---------------------------------------------------------------------
-static void handleJogLine(const char *p) {
+static void serviceHome() {
+  HomeStatus s = homeStep();
+  if (s == HOMING_RUNNING) return;
+  task = TASK_IDLE;
+  if (s == HOMING_DONE) Serial.println(F("HOME DONE - squared, zero set here"));
+}
+
+// =====================================================================
+// 3. JOG
+//    J<axis A-E><motor 0-2><signed mm> and Enter, e.g. JA0 5, JB1-2.5
+// =====================================================================
+static void jogCommand(const char *p) {
   while (*p == ' ') p++;
   char ax = (char)toupper((unsigned char)*p);
   if (ax < 'A' || ax > 'E') {
@@ -131,161 +168,260 @@ static void handleJogLine(const char *p) {
     return;
   }
 
-  uint8_t axis = (uint8_t)(ax - 'A');
   int32_t steps;
-  if (!jogAxis(axis, motorMask, mm, steps)) {
+  if (!jogAxis((uint8_t)(ax - 'A'), motorMask, mm, steps)) {
     Serial.print(F("JOG ERR: axis ")); Serial.print(ax); Serial.println(F(" is busy"));
     return;
   }
   Serial.print(F("JOG ")); Serial.print(ax); Serial.print(motor); Serial.print(' ');
   Serial.print(mm, 3); Serial.print(F(" mm ("));
   Serial.print(steps); Serial.println(F(" steps) - zero reference shifted"));
-  if (steps != 0) jogPending = true;
+  if (steps != 0) task = TASK_JOG;
 }
 
-// ---------------------------------------------------------------------
-// Non-blocking command input: next serial byte, or the start button
-// (edge-triggered: one START_BYTE per press, after a 25 ms debounce).
-// Returns 0 if nothing arrived.
-// ---------------------------------------------------------------------
-static char readCommand() {
-  if (Serial.available() > 0) return (char)Serial.read();
+static void serviceJog() {
+  if (anyAxisActive()) return;
+  task = TASK_IDLE;
+  Serial.println(F("JOG DONE"));
+}
 
+// =====================================================================
+// 4. GO TO ZERO (C) and INFO (I)
+// =====================================================================
+// Every axis goes to 0 mm and they all arrive together, at about JOG_SPEED_MM_S
+// for the axis with the longest way.
+static void goZero() {
+  float farthest = 0;
+  for (uint8_t a = 0; a < 5; a++) farthest = max(farthest, fabsf(axisPositionMm(a)));
+  uint32_t ms = (uint32_t)((farthest / JOG_SPEED_MM_S + 1.0f) * 1000.0f);   // +1 s covers the ramps
+  for (uint8_t a = 0; a < 5; a++) startAxisMove(a, 0, ms);
+  Serial.print(F("GO ZERO: all axes to 0 mm in ")); Serial.print(ms); Serial.println(F(" ms"));
+  task = TASK_GO_ZERO;
+}
+
+static void serviceGoZero() {
+  if (anyAxisActive()) return;
+  task = TASK_IDLE;
+  where = POS_ZERO;
+  Serial.println(F("DONE ZERO"));
+}
+
+static void printInfo() {
+  Serial.print(F("POS"));
+  for (uint8_t a = 0; a < 5; a++) {
+    Serial.print(' '); Serial.print((char)('A' + a)); Serial.print('='); Serial.print(axisPositionMm(a), 2);
+  }
+  Serial.println(F(" mm"));
+}
+
+// =====================================================================
+// 5. SEQUENCES (PRE / MAIN / POST from choreography.h)
+//    The sequence clock never stops: A, B and C run exactly as the table says.
+//    A HOME_DE row only concerns D and E: D/E rows that start at or after it
+//    are held until homing is done (then they start at once if their time has
+//    already passed). Homing itself starts once D and E have stopped.
+// =====================================================================
+static const char* const SEQ_NAME[3] = { "PRE", "MAIN", "POST" };
+static const Where SEQ_FROM[3] = { POS_ZERO, POS_BASE, POS_BASE };
+static const Where SEQ_TO[3]   = { POS_BASE, POS_BASE, POS_ZERO };
+
+static struct {
+  int      id;                    // 0 PRE, 1 MAIN, 2 POST
+  uint32_t start;                 // millis() at sequence time 0
+  bool     homing;                // a HOME row is running
+  uint32_t homeAt;                // sequence time of that HOME row
+  bool     armed[MAX_LEN];        // row already started
+} seq;
+
+static void startSequence(int id, char cmd) {
+  if (where != SEQ_FROM[id]) { ignoredWrongPlace(cmd, SEQ_FROM[id]); return; }
+  seq.id = id;
+  seq.start = millis();
+  seq.homing = false;
+  for (int i = 0; i < MAX_LEN; i++) seq.armed[i] = false;
+  task = TASK_SEQUENCE;
+  Serial.print(F("START ")); Serial.println(SEQ_NAME[id]);
+}
+
+static bool isDE(AxisId a) { return a == D || a == E; }
+
+static bool startRow(const Move &m) {
+  uint32_t duration = m.end_ms - m.start_ms;
+  if (!startAxisMove(m.axis, m.pos_mm, duration)) return false;
+#ifdef REPORT_MOVES
+  Serial.print((char)('A' + m.axis)); Serial.print(F(" -> ")); Serial.print(m.pos_mm, 1);
+  Serial.print(F(" mm in ")); Serial.print(duration); Serial.println(F(" ms"));
+#endif
+  return true;
+}
+
+static void serviceSequence() {
+  const Move *rows = rowsOf(seq.id);
+  const int len = lenOf(seq.id);
+  uint32_t t = millis() - seq.start;
+
+  // D and E rows at or after this time wait for the HOME row: the one running
+  // now, or else the earliest one not yet run.
+  int home = -1;
+  uint32_t barrier = 0xFFFFFFFFUL;
+  if (seq.homing) {
+    barrier = seq.homeAt;
+  } else {
+    for (int i = 0; i < len; i++)
+      if (!seq.armed[i] && rows[i].is_home && rows[i].start_ms < barrier) { home = i; barrier = rows[i].start_ms; }
+  }
+
+  bool allArmed = true;
+  bool deArmed = true;                             // every D/E row before the barrier has started
+  for (int i = 0; i < len; i++) {
+    if (seq.armed[i]) continue;
+    allArmed = false;
+    if (rows[i].is_home) continue;
+    if (isDE(rows[i].axis) && rows[i].start_ms >= barrier) continue;
+    if (t >= rows[i].start_ms && startRow(rows[i])) seq.armed[i] = true;
+    else if (isDE(rows[i].axis)) deArmed = false;
+  }
+
+  if (seq.homing) {
+    HomeStatus s = homeStep();
+    if (s == HOMING_RUNNING) return;
+    seq.homing = false;
+    if (s == HOMING_FAILED) {                      // never carry on with the show after a failed home
+      stopAllAxes();
+      task = TASK_IDLE;
+      where = POS_LOST;
+      Serial.print(F("ABORT ")); Serial.println(SEQ_NAME[seq.id]);
+      return;
+    }
+    Serial.println(F("HOME DONE"));
+    return;
+  }
+
+  if (home >= 0 && t >= barrier && deArmed && !axisActive(D) && !axisActive(E)) {
+    seq.armed[home] = true;
+    seq.homing = true;
+    seq.homeAt = barrier;
+    homeStart(CLAMP_E, COUNT(CLAMP_E));
+    return;
+  }
+
+  if (allArmed && !anyAxisActive()) {
+    task = TASK_IDLE;
+    where = SEQ_TO[seq.id];                        // PRE and MAIN leave us at base, POST at 0
+    Serial.print(F("DONE ")); Serial.println(SEQ_NAME[seq.id]);
+  }
+}
+
+// =====================================================================
+// 6. SCRAM (X): graceful stop of whatever is running
+// =====================================================================
+static char lineCmd = 0;        // set while the argument line of J or R is being typed
+
+static void scram() {
+  stopAllAxes();
+  lineCmd = 0;
+  if (task == TASK_SEQUENCE || task == TASK_GO_ZERO) where = POS_LOST;   // got cut off half way
+  Serial.println(task == TASK_IDLE ? F("SCRAM: nothing was running") : F("SCRAM: stopping"));
+  if (where == POS_LOST) { Serial.print(F("Machine is ")); Serial.println(WHERE_NAME[where]); }
+  task = TASK_IDLE;
+}
+
+// =====================================================================
+// 7. COMMAND INPUT: serial bytes and the start button
+// =====================================================================
+static char     lineBuf[24];
+static uint8_t  lineLen = 0;
+static uint32_t lineLastRx = 0;
+
+static void beginLine(char cmd) {
+  lineCmd = cmd;
+  lineLen = 0;
+  lineLastRx = millis();
+}
+
+// A byte that belongs to the J or R argument line being typed.
+static void lineByte(char c) {
+  lineLastRx = millis();
+  if (c == CANCEL_BYTE) {
+    lineCmd = 0;
+    Serial.println(F("CANCELLED: line scrapped, type a new command"));
+  } else if (c == '\n' || c == '\r') {
+    lineBuf[lineLen] = 0;
+    char cmd = lineCmd;
+    lineCmd = 0;
+    if (cmd == JOG_BYTE) jogCommand(lineBuf);
+    else                 homeCommand(lineBuf);
+  } else if (lineLen < sizeof(lineBuf) - 1) {
+    lineBuf[lineLen++] = c;
+  }
+}
+
+// A command byte. (STOP_BYTE is handled in pollInput so it works at any time.)
+static void command(char c) {
+  switch (c) {
+    // ---- 1. automatic ----
+    case PRE_BYTE:   if (ready(c)) startSequence(0, c); break;
+    case START_BYTE: if (ready(c)) startSequence(1, c); break;
+    case POST_BYTE:  if (ready(c)) startSequence(2, c); break;
+
+    // ---- 2. manual ----
+    case HOME_BYTE:
+    case JOG_BYTE:   if (ready(c)) beginLine(c); break;
+    case ZERO_BYTE:  if (ready(c)) goZero(); break;
+    case INFO_BYTE:  printInfo(); break;
+    default: break;                                // newlines etc.
+  }
+}
+
+// Edge-triggered: one press = one START_BYTE, after a 25 ms debounce.
+static bool startButtonPressed() {
   static uint32_t lowSince = 0;
   static bool fired = false;
   if (digitalRead(START_BUTTON_PIN) == LOW) {
     if (lowSince == 0) lowSince = millis();
-    else if (!fired && millis() - lowSince > 25) { fired = true; return START_BYTE; }
+    else if (!fired && millis() - lowSince > 25) { fired = true; return true; }
   } else {
     lowSince = 0;
     fired = false;
   }
-  return 0;
+  return false;
 }
 
-static void beginSequence(int id) {
-  curId = id;
-  for (int i = 0; i < MAX_LEN; i++) moveTriggered[i] = false;
-  sequenceStart = millis();
-  running = true;
-  Serial.print(F("START ")); Serial.println(SEQ_NAME[id]);
+static void pollInput() {
+  while (Serial.available() > 0) {
+    char c = (char)Serial.read();
+    if (c == STOP_BYTE)  scram();
+    else if (lineCmd)    lineByte(c);
+    else                 command(c);
+  }
+  if (lineCmd) {
+    if (millis() - lineLastRx > JOG_LINE_TIMEOUT_MS) {
+      lineCmd = 0;
+      Serial.println(F("LINE ERR: not finished in time, dropped"));
+    }
+  } else if (startButtonPressed()) {
+    command(START_BYTE);
+  }
 }
 
+// =====================================================================
+// 8. SETUP / LOOP
+// =====================================================================
 void setup() {
   Serial.begin(115200);
   pinMode(START_BUTTON_PIN, INPUT_PULLUP);
   pinMode(HOME_E0_PIN, INPUT_PULLUP);
   pinMode(HOME_E1_PIN, INPUT_PULLUP);
   stepperInit();
-  for (int i = 0; i < MAX_LEN; i++) moveTriggered[i] = false;
 }
 
 void loop() {
-  if (homing) { serviceHoming(); return; }
-
-  if (!running) {
-    // --- jog line collection (after a 'J'), serial only ---
-    static bool     jogCollecting = false;
-    static char     jogBuf[24];
-    static uint8_t  jogLen = 0;
-    static uint32_t jogLastRx = 0;
-
-    if (jogCollecting) {
-      while (Serial.available() > 0) {
-        char ch = (char)Serial.read();
-        jogLastRx = millis();
-        if (ch == '\n' || ch == '\r') {
-          jogBuf[jogLen] = 0;
-          jogCollecting = false;
-          handleJogLine(jogBuf);
-          break;
-        }
-        if (jogLen < sizeof(jogBuf) - 1) jogBuf[jogLen++] = ch;
-      }
-      if (jogCollecting && millis() - jogLastRx > JOG_LINE_TIMEOUT_MS) {
-        jogCollecting = false;
-        Serial.println(F("JOG ERR: line not finished in time, dropped"));
-      }
-      return;
-    }
-
-    if (jogPending && !anyAxisActive()) {
-      jogPending = false;
-      Serial.println(F("JOG DONE"));
-    }
-
-    char c = readCommand();
-    if (c == 'J' || c == 'j') {
-      jogCollecting = true;
-      jogLen = 0;
-      jogLastRx = millis();
-      return;
-    }
-    if (c == HOME_BYTE || c == 'r') {
-      if (anyAxisActive())  Serial.println(F("IGNORED R: a jog is still moving"));
-      else if (atBase)      Serial.println(F("IGNORED R: at base, send Z first"));
-      else                  beginHoming();
-      return;
-    }
-    if ((c == PRE_BYTE || c == START_BYTE || c == POST_BYTE) && anyAxisActive()) {
-      Serial.println(F("IGNORED: a jog is still moving"));
-      return;
-    }
-    if (c == PRE_BYTE) {
-      if (atBase) Serial.println(F("IGNORED P: already at base, send Z first"));
-      else        beginSequence(0);
-    } else if (c == START_BYTE) {
-      if (!atBase) Serial.println(F("IGNORED S: not at base, send P first"));
-      else         beginSequence(1);
-    } else if (c == POST_BYTE) {
-      if (!atBase) Serial.println(F("IGNORED Z: already at 0"));
-      else         beginSequence(2);
-    }
-    return;
-  }
-
-  const Move *rows = rowsOf(curId);
-  int len = lenOf(curId);
-  uint32_t elapsed = millis() - sequenceStart;
-
-  // The earliest HOME row not yet run is a barrier: rows starting at or after it
-  // wait until homing is done. Homing itself waits only for D and E to stop (the
-  // compile-time checks guarantee their earlier rows end by then); A-C moves
-  // already under way just keep running.
-  int homeIdx = -1;
-  for (int i = 0; i < len; i++)
-    if (!moveTriggered[i] && rows[i].is_home && (homeIdx < 0 || rows[i].start_ms < rows[homeIdx].start_ms))
-      homeIdx = i;
-  uint32_t holdFrom = (homeIdx >= 0) ? rows[homeIdx].start_ms : 0xFFFFFFFFUL;
-
-  bool allArmed = true;
-  bool beforeHomeArmed = true;
-  for (int i = 0; i < len; i++) {
-    if (moveTriggered[i]) continue;
-    allArmed = false;
-    if (rows[i].is_home || rows[i].start_ms >= holdFrom) continue;
-    if (elapsed >= rows[i].start_ms &&
-        startAxisMove(rows[i].axis, rows[i].pos_mm, rows[i].end_ms - rows[i].start_ms)) {
-      moveTriggered[i] = true;
-    } else {
-      beforeHomeArmed = false;
-    }
-  }
-
-  if (homeIdx >= 0 && elapsed >= holdFrom && beforeHomeArmed &&
-      !axisActive(D) && !axisActive(E)) {
-    moveTriggered[homeIdx] = true;
-    homeRowMs = holdFrom;
-    beginHoming();
-    homeInSeq = true;                              // after beginHoming(), which clears it
-    return;
-  }
-
-  // Finished: every move armed and every axis has stopped.
-  if (allArmed && !anyAxisActive()) {
-    running = false;
-    atBase = (curId != 2);                              // PRE and MAIN leave us at base, POST at 0
-    while (Serial.available() > 0) Serial.read();       // drop commands sent mid-run
-    Serial.print(F("DONE ")); Serial.println(SEQ_NAME[curId]);
+  pollInput();
+  switch (task) {
+    case TASK_SEQUENCE: serviceSequence(); break;
+    case TASK_JOG:      serviceJog();      break;
+    case TASK_HOME:     serviceHome();     break;
+    case TASK_GO_ZERO:  serviceGoZero();   break;
+    default: break;
   }
 }

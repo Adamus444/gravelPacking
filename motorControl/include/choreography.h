@@ -7,8 +7,8 @@
  *    at start_ms." Positions are ABSOLUTE (0 = power-up position). Times are
  *    ms from that sequence's own trigger. Speed is derived from distance and
  *    duration. Axes not mentioned hold position.
- *   A row   { start_ms, HOME_DE }   homes E against D mid-sequence (see
- *   doc/sequence_homing.md).
+ *   A row   { start_ms, HOME_DE }   clamps E down onto D mid-sequence: E only,
+ *   D stays (see doc/sequence_homing.md).
 */
 #include <Arduino.h>
 
@@ -26,8 +26,9 @@ enum AxisId { A = 0, B = 1, C = 2, D = 3, E = 4, HOME_NONE = 5 };
 
 // HOME_DE: use in place of the target position to insert a homing step, e.g.
 //     { 7000, HOME_DE },
-// At that time E is jogged (like serial 'R') until both E switches close, with D
-// held still; the zero of E shifts to that point. No end time and no position:
+// At that time E is jogged towards D until both switches close, with D held
+// still (the R command is different: there D moves too). The zero of E shifts
+// to that point. No end time and no position:
 // the duration depends on where the switches are. See doc/sequence_homing.md.
 struct HomeTag {};
 constexpr HomeTag HOME_DE = {};

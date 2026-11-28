@@ -84,6 +84,7 @@ static volatile AxisState axisState[5];
 
 // Loop-side only
 static int32_t posSteps[5] = {0, 0, 0, 0, 0};  // commanded absolute position, steps
+static int8_t  moveDir[5]  = {0, 0, 0, 0, 0};  // direction of the running remembered move; 0 for a jog
 
 // ---------------------------------------------------------------------
 // Fast pin resolution: bind once at init, use raw register writes after.
@@ -238,6 +239,7 @@ bool startAxisMove(uint8_t axis, float target_mm, uint32_t duration_ms) {
 
   commitMove(axis, 3, delta, vPeak, A);                 // both motors
   posSteps[axis] = target;
+  moveDir[axis] = (delta > 0) ? 1 : -1;
   return true;
 }
 
@@ -264,7 +266,47 @@ bool jogAxis(uint8_t axis, uint8_t motorMask, float mm, int32_t &stepsOut) {
   if (vTri < vPeak) vPeak = vTri;
 
   commitMove(axis, motorMask, delta, vPeak, A);         // posSteps deliberately NOT updated
+  moveDir[axis] = 0;
   return true;
+}
+
+// posSteps is where the running move ends up; the steps not yet emitted are
+// still to come.
+float axisPositionMm(uint8_t axis) {
+  noInterrupts();
+  int32_t remaining = axisState[axis].stepsRemaining;
+  interrupts();
+  return (float)(posSteps[axis] - moveDir[axis] * remaining) / STEPS_PER_MM[axis];
+}
+
+// ---------------------------------------------------------------------
+// Graceful stop. The ISR starts ramping down once stepsRemaining <= decelSteps,
+// so cutting stepsRemaining (and decelSteps) down to the steps the ramp needs
+// from the current speed makes it brake at once, with the normal accel.
+// posSteps already holds the END of the move, so it is pulled back by the
+// steps that will never be emitted.
+// ---------------------------------------------------------------------
+void stopAllAxes() {
+  for (uint8_t axis = 0; axis < 5; axis++) {
+    noInterrupts();
+    uint32_t v = axisState[axis].v;
+    bool moving = axisState[axis].active && axisState[axis].stepsRemaining > 0;
+    interrupts();
+    if (!moving) continue;
+
+    float vs = (float)v * ((float)ISR_FREQ_HZ / 4294967296.0f);        // steps/s
+    float A  = ACCEL_MM_S2[axis] * STEPS_PER_MM[axis];
+    int32_t brake = (int32_t)(vs * vs / (2.0f * A)) + 2;               // ramp-down steps (+2 margin)
+
+    noInterrupts();
+    int32_t remaining = axisState[axis].stepsRemaining;
+    if (brake < remaining) {
+      axisState[axis].stepsRemaining = brake;
+      axisState[axis].decelSteps = brake;
+      posSteps[axis] -= moveDir[axis] * (remaining - brake);
+    }
+    interrupts();
+  }
 }
 
 bool axisActive(uint8_t axis) {

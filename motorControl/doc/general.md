@@ -12,10 +12,11 @@
   include/choreography.h     THE SHOW: TIME_MULT and the PRE/MAIN/POST tables
   include/sequence_checks.h  compile-time checks of those tables (static_assert)
   include/stepper.h          the interface to the step generator
-  src/stepper.cpp            Timer1 ISR, motion profile, jog. The only code
-                             that touches step/dir pins.
-  src/main.cpp               (this file) serial/button commands, jog parser,
-                             sequence state machine
+  src/stepper.cpp            Timer1 ISR, motion profile, jog, graceful stop. The
+                             only code that touches step/dir pins.
+  src/main.cpp               commands, jog, homing, go-to-zero, sequence state
+                             machine (numbered sections, one per feature)
+  doc/sequence_homing.md     homing: the R command and HOME_DE rows
 
  ---------------------------------------------------------------------
  HOW TO USE (read this first)
@@ -40,17 +41,38 @@
   machine by hand BEFORE powering on. Position is tracked in steps in RAM
   only (no feedback), so a reset forgets where the machine is.
 
-  Allowed order (a human drives it; anything else is ignored with a
-  message on Serial @115200):
-        at 0 --P--> at base --S--> at base --S--> ... --Z--> at 0
-  P is only accepted at 0, S and Z only at base, and nothing is accepted
-  while a sequence is running. Bytes received mid-run are discarded when
-  the run ends (no queued surprise runs). Other bytes (e.g. '\n') are
-  ignored. Serial prints "START <name>" and "DONE <name>".
-  The button triggers MAIN only, once per press.
+  COMMANDS. Serial @115200, capital letters only. The bytes are set in
+  config.h. Two groups (a convention, nothing in the code):
 
-  JOG (re-zeroing):  J<axis><motor><mm>   then newline, e.g.
-        JA0 5      JB1-2.5      Jc0 0.3      JD2 1
+  1. AUTOMATIC: run the tables.
+        at 0 --P--> at base --S--> at base --S--> ... --Z--> at 0
+     P only at 0, S and Z only at base (the button is S). Anything else is
+     refused with a message that says where the machine is and where it
+     needs to be. Serial prints "START <name>" / "DONE <name>"; turn on
+     REPORT_MOVES in config.h to also see every row as it starts.
+
+  2. MANUAL: you drive the machine. Only when nothing is running.
+     X  scram. Works at any time, on a sequence, jog, R or C, even in the
+        middle of typing a line. Every moving axis ramps down with its normal
+        accel (no lost steps), then stops. If a sequence or C was cut off the
+        machine is "lost": P/S/Z/R are refused until C. (A jog or R scram
+        keeps the state.) It is a software stop; real safety is electrical.
+     C  go to 0 mm on every axis, all arriving together, at about
+        JOG_SPEED_MM_S. Typical use: X, jog the machine onto the right
+        coordinates, C, P.
+     I  print the position of every axis in mm (also while moving).
+     J  jog, see below.
+     R  homing, see doc/sequence_homing.md. RD squares D and E against the
+        switches, RB (B and C) is a placeholder. Only at 0.
+     J and R take an argument line: type it and press Enter. A line left for
+     more than JOG_LINE_TIMEOUT_MS between characters is dropped, and Ctrl+X
+     (CANCEL_BYTE) scraps it at once so you can type a new one.
+
+  Commands received while something runs are refused ("IGNORED ...: busy"),
+  never queued. Quick reference of all the bytes: doc/serial_commands.md.
+
+  JOG (re-zeroing):  J<axis><motor><mm>   then Enter, e.g.
+        JA0 5      JB1-2.5      JC0 0.3      JD2 1
     Physically steps ONE motor of one axis by a signed distance in mm, at
     JOG_SPEED_MM_S, WITHOUT updating the tracked position. axis = A-E,
     motor = 0 or 1 (the first / second entry of that axis in MOTOR_PINS),
@@ -63,22 +85,18 @@
     NOTE: jogging a single motor of a dual-motor axis changes the
     alignment between its two motors (that is the point, e.g. squaring a
     gantry); all later moves keep that offset.
-    Only accepted while no sequence is running, and only if that axis is
-    not already moving. Serial prints "JOG <axis><motor> <mm> (<n> steps)"
-    and "JOG DONE". The line MUST end with a newline (set the Serial
-    Monitor to "Newline"); it is dropped if more than JOG_LINE_TIMEOUT_MS
-    (2 s) passes between typed characters. Moves are limited to
-    +/- JOG_MAX_MM per command; send several for longer jogs.
-    While any axis is jogging, P/S/Z/button are ignored.
-  There is NO abort/e-stop in firmware: a running sequence always
-  finishes. Cut driver power for an emergency.
+    Serial prints "JOG <axis><motor> <mm> (<n> steps)" and "JOG DONE".
+    Moves are limited to +/- JOG_MAX_MM per command; send several for
+    longer jogs.
+  Sequences are never aborted on their own except when a HOME_DE row fails;
+  use X.
   Each table needs at least one row. For a no-op PRE/POST, use a
   zero-distance row, e.g. { 0, 1000, A, 0 } (a move to where it already is
   does nothing).
 
-  HOMING IN A SEQUENCE: a row `{ start_ms, HOME_DE }` homes E against D
-  mid-sequence (same motion as serial 'R'), shifting E's zero. See
-  doc/sequence_homing.md.
+  HOMING IN A SEQUENCE: a row `{ start_ms, HOME_DE }` clamps E down onto D
+  mid-sequence (only E moves, until both switches click), shifting E's
+  zero. See doc/sequence_homing.md.
 
   Sequence checks (see sequence_checks.h) run at compile time; a failure
   names the row, the rule and the sequence.
@@ -96,6 +114,10 @@
     config.h / choreography.h / sequence_checks.h / stepper.h+.cpp / main.cpp;
     Move constructor applies TIME_MULT (no casts in the tables); PAIR()
     shorthand for two axes with the same window and target.
+    v7 main.cpp reorganised into sections; HOME_DE rows (mid-sequence E
+    homing); R<letter> homing command (RD squares D and E); X graceful
+    scram (stopAllAxes), C go to 0, I position info (axisPositionMm),
+    Ctrl+X cancels a typed J/R line, REPORT_MOVES; capital letters only.
 
  No AccelStepper/MultiStepper dependency - self-contained beyond avr/io.h,
  which Arduino.h already pulls in.

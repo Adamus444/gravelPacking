@@ -20,6 +20,16 @@ bool startAxisMove(uint8_t axis, float target_mm, uint32_t duration_ms);
 // Returns false if the axis is busy.
 bool jogAxis(uint8_t axis, uint8_t motorMask, float mm, int32_t &stepsOut);
 
+// Where `axis` is right now, in mm from the current zero (accounts for steps
+// of a move that are still to come, so it is right mid-move too).
+float axisPositionMm(uint8_t axis);
+
+// Graceful stop of every moving axis: each one ramps down with its normal
+// accel and then halts. No steps are lost, and the remembered positions are
+// corrected for the part of a move that was cut off. Returns immediately;
+// poll anyAxisActive() to see when everything has stopped.
+void stopAllAxes();
+
 // True while `axis` is still emitting steps.
 bool axisActive(uint8_t axis);
 
