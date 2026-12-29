@@ -23,7 +23,7 @@
  *   4. End positions: MAIN must end every axis where MAIN started it
  *      (= base), so it can repeat. POST must end every axis at 0 mm.
  *      (PRE has no end rule.)
- *   5. HOME rows ({ start_ms, HOME_DE }) are a barrier for D and E: every D or
+ *   5. CLAMP_D rows ({ start_ms, CLAMP_D }) are a barrier for D and E: every D or
  *      E row that starts before it must also END by its start_ms (D and E must
  *      be stopped when homing begins). A-C rows are unrestricted. HOME rows are exempt from rules 1 and 3
  *      (no end time, no distance) and don't affect any axis's tracked position.

@@ -13,12 +13,15 @@
 // =====================================================================
 // Where the machine is, as far as the sequences are concerned.
 enum Where : uint8_t { POS_ZERO, POS_BASE, POS_LOST };
-static const char* const WHERE_NAME[3] = { "at 0", "at base", "lost after a stop (send C to go to 0)" };
+static const char* const WHERE_NAME[3] = { "at 0", "at base", "floating after a stop (go to 0)" };
 static Where where = POS_ZERO;
 
 // What is running right now. Only one thing at a time.
-enum Task : uint8_t { TASK_IDLE, TASK_SEQUENCE, TASK_JOG, TASK_HOME, TASK_GO_ZERO };
+enum Task : uint8_t { TASK_IDLE, TASK_SEQUENCE, TASK_JOG, TASK_MOVE, TASK_HOME, TASK_GO_ZERO };
 static Task task = TASK_IDLE;
+
+// Runtime clamp depth used by { start, end, AXIS, CLAMP_DEPTH } rows in choreography.h.
+static float clampDepthMm = CLAMP_DEPTH_DEFAULT_MM;
 
 // A new command is refused while a task runs or an axis is still moving
 // (e.g. ramping down after X).
@@ -46,8 +49,9 @@ static void ignoredWrongPlace(char cmd, Where need) {
 struct HomeAxis { uint8_t axis; int8_t dir; };   // an axis that closes in on the switches, and which way
 
 // The sets of axes that can close in on the switches.
-static const HomeAxis SQUARE_DE[] = { { D, HOME_DIR_D }, { E, HOME_DIR_E } };   // R D: both close in
-static const HomeAxis CLAMP_E[]   = { { E, HOME_DIR_E } };                      // HOME_DE row: D stays, E closes in
+static const HomeAxis SQUARE_DE[]    = { { D, HOME_DIR_D }, { E, HOME_DIR_E } };   // R D: both close in
+static const HomeAxis CLAMP_E_AXES[] = { { E, HOME_DIR_E } };                      // F E: D stays, E closes in
+static const HomeAxis CLAMP_D_AXES[] = { { D, HOME_DIR_D } };                      // F D / CLAMP_D row: D closes in, E stays
 
 static const uint8_t HOME_PIN[2] = { HOME_E0_PIN, HOME_E1_PIN };
 
@@ -105,10 +109,16 @@ static HomeStatus homeStep() {
 }
 
 // ---- R command: R<letter> picks what to home. Add new pairs here. ----
+// also the F command added here. decide what to clamp
 struct HomeTarget { char letter; const char *name; const HomeAxis *axes; uint8_t count; };
 static const HomeTarget HOME_TARGETS[] = {
   { 'D', "D and E", SQUARE_DE, COUNT(SQUARE_DE) },
   { 'B', "B and C", nullptr,   0 },                // no switches on B and C yet
+};
+static const HomeTarget CLAMP_TARGETS[] = {
+  { 'D', "clamp D", CLAMP_D_AXES, COUNT(CLAMP_D_AXES) },
+  { 'E', "clamp E", CLAMP_E_AXES, COUNT(CLAMP_E_AXES) },
+  { 'C', "clamp C", nullptr,      0 },                // no switches on B and C yet
 };
 
 static void homeCommand(const char *p) {
@@ -130,16 +140,36 @@ static void homeCommand(const char *p) {
   Serial.println(F("HOME ERR: expected R<D|B> and Enter: RD = D and E, RB = B and C"));
 }
 
+static void clampCommand(const char *p) {
+  while (*p == ' ') p++;
+  char letter = (char)toupper((unsigned char)*p);
+
+  for (const HomeTarget &t : CLAMP_TARGETS) {
+    if (t.letter != letter) continue;
+    if (t.count == 0) {
+      Serial.print(F("CLAMP ")); Serial.print(t.name); Serial.println(F(": nothing to do yet, no switches there"));
+      return;
+    }
+    if (where != POS_ZERO) { ignoredWrongPlace(CLAMP_BYTE, POS_ZERO); return; }
+    Serial.print(F("CLAMP ")); Serial.println(t.name);
+    homeStart(t.axes, t.count);
+    task = TASK_HOME;
+    return;
+  }
+  Serial.println(F("CLAMP ERR: expected F<D|E|C> and Enter: FD = D, FE = E, FC = C"));
+}
+
 static void serviceHome() {
   HomeStatus s = homeStep();
   if (s == HOMING_RUNNING) return;
   task = TASK_IDLE;
-  if (s == HOMING_DONE) Serial.println(F("HOME DONE - squared, zero set here"));
+  if (s == HOMING_DONE) Serial.println(F("HOME DONE - zero set here"));
 }
 
 // =====================================================================
-// 3. JOG
+// 3. JOG and MOVE
 //    J<axis A-E><motor 0-2><signed mm> and Enter, e.g. JA0 5, JB1-2.5
+//    M<axis A-E><signed mm>
 // =====================================================================
 static void jogCommand(const char *p) {
   while (*p == ' ') p++;
@@ -185,6 +215,62 @@ static void serviceJog() {
   Serial.println(F("JOG DONE"));
 }
 
+static void manualMoveCommand(const char *p) {
+  while (*p == ' ') p++;
+  char ax = (char)toupper((unsigned char)*p);
+  if (ax < 'A' || ax > 'E') {
+    Serial.println(F("MOVE ERR: expected M<axis A-E><pos mm>, e.g. MA 20 or MD-2"));
+    return;
+  }
+  p++;
+  char *end;
+  float targetMm = (float)strtod(p, &end);
+  if (end == p) {
+    Serial.println(F("MOVE ERR: missing position, e.g. MA 20 or MD-2"));
+    return;
+  }
+
+  uint8_t axis = (uint8_t)(ax - 'A');
+  float dist = fabsf(targetMm - axisPositionMm(axis));
+  uint32_t ms = (uint32_t)((dist / JOG_SPEED_MM_S + 1.0f) * 1000.0f);  // +1 s covers ramps
+  if (!startAxisMove(axis, targetMm, ms)) {
+    Serial.print(F("MOVE ERR: axis ")); Serial.print(ax); Serial.println(F(" is busy"));
+    return;
+  }
+  Serial.print(F("MOVE ")); Serial.print(ax); Serial.print(F(" -> "));
+  Serial.print(targetMm, 3); Serial.print(F(" mm in ")); Serial.print(ms); Serial.println(F(" ms"));
+  if (axisActive(axis)) task = TASK_MOVE;
+}
+
+static void serviceMove() {
+  if (anyAxisActive()) return;
+  task = TASK_IDLE;
+  Serial.println(F("MOVE DONE"));
+}
+
+// V<mm> + Enter: set runtime clamp depth used by CLAMP_DEPTH rows.
+// V + Enter (no number): print the current value.
+static void clampDepthCommand(const char *p) {
+  while (*p == ' ') p++;
+  if (*p == 0) {
+    Serial.print(F("CLAMP DEPTH = ")); Serial.print(clampDepthMm, 2); Serial.println(F(" mm"));
+    return;
+  }
+  char *end;
+  float mm = (float)strtod(p, &end);
+  if (end == p) {
+    Serial.println(F("CLAMP DEPTH ERR: expected V<mm> and Enter, e.g. V-2.5"));
+    return;
+  }
+  if (!(fabsf(mm) <= CLAMP_DEPTH_MAX_MM)) {
+    Serial.print(F("CLAMP DEPTH ERR: |value| must be <= "));
+    Serial.print(CLAMP_DEPTH_MAX_MM, 1); Serial.println(F(" mm"));
+    return;
+  }
+  clampDepthMm = mm;
+  Serial.print(F("CLAMP DEPTH set to ")); Serial.print(clampDepthMm, 2); Serial.println(F(" mm"));
+}
+
 // =====================================================================
 // 4. GO TO ZERO (C) and INFO (I)
 // =====================================================================
@@ -206,12 +292,44 @@ static void serviceGoZero() {
   Serial.println(F("DONE ZERO"));
 }
 
-static void printInfo() {
-  Serial.print(F("POS"));
-  for (uint8_t a = 0; a < 5; a++) {
-    Serial.print(' '); Serial.print((char)('A' + a)); Serial.print('='); Serial.print(axisPositionMm(a), 2);
+static void printInfo(const char *p) {
+  while (*p == ' ') p++;
+  char sub = (char)toupper((unsigned char)*p);
+
+  if (sub == INFO_POS_BYTE) {
+    Serial.print(F("POS"));
+    for (uint8_t a = 0; a < 5; a++) {
+      Serial.print(' '); Serial.print((char)('A' + a)); Serial.print('='); Serial.print(axisPositionMm(a), 2);
+    }
+    Serial.println(F(" mm"));
+    return;
   }
-  Serial.println(F(" mm"));
+
+  if (sub == INFO_SWITCH_BYTE) {
+    p++;
+    while (*p == ' ') p++;
+    if (*p == 0) {
+      for (uint8_t s = 0; s < COUNT(HOME_PIN); s++) {
+        Serial.print(F("switch ")); Serial.print(s); Serial.print(F(": "));
+        Serial.println(switchClosed(s));
+      }
+      return;
+    }
+    if (*p >= '0' && *p < (char)('0' + COUNT(HOME_PIN))) {
+      uint8_t s = (uint8_t)(*p - '0');
+      Serial.print(F("switch ")); Serial.print(s); Serial.print(F(": "));
+      Serial.println(switchClosed(s));
+      return;
+    }
+    Serial.println(F("INFO ERR: switch must be 0 or 1 (or leave empty for all)"));
+    return;
+  }
+
+  Serial.print(F("INFO ERR: expected "));
+  Serial.print(INFO_BYTE); Serial.print(INFO_POS_BYTE); Serial.print(F(", "));
+  Serial.print(INFO_BYTE); Serial.print(INFO_SWITCH_BYTE); Serial.print(F(", "));
+  Serial.print(INFO_BYTE); Serial.print(INFO_SWITCH_BYTE); Serial.print(F("0 or "));
+  Serial.print(INFO_BYTE); Serial.print(INFO_SWITCH_BYTE); Serial.println('1');
 }
 
 // =====================================================================
@@ -247,9 +365,10 @@ static bool isDE(AxisId a) { return a == D || a == E; }
 
 static bool startRow(const Move &m) {
   uint32_t duration = m.end_ms - m.start_ms;
-  if (!startAxisMove(m.axis, m.pos_mm, duration)) return false;
+  float target = m.use_clamp_depth ? clampDepthMm : m.pos_mm;
+  if (!startAxisMove(m.axis, target, duration)) return false;
 #ifdef REPORT_MOVES
-  Serial.print((char)('A' + m.axis)); Serial.print(F(" -> ")); Serial.print(m.pos_mm, 1);
+  Serial.print((char)('A' + m.axis)); Serial.print(F(" -> ")); Serial.print(target, 1);
   Serial.print(F(" mm in ")); Serial.print(duration); Serial.println(F(" ms"));
 #endif
   return true;
@@ -301,7 +420,7 @@ static void serviceSequence() {
     seq.armed[home] = true;
     seq.homing = true;
     seq.homeAt = barrier;
-    homeStart(CLAMP_E, COUNT(CLAMP_E));
+    homeStart(CLAMP_D_AXES, COUNT(CLAMP_D_AXES));
     return;
   }
 
@@ -313,9 +432,9 @@ static void serviceSequence() {
 }
 
 // =====================================================================
-// 6. SCRAM (X): graceful stop of whatever is running
+// 6. SCRAM (Ctrl+X): graceful stop of whatever is running
 // =====================================================================
-static char lineCmd = 0;        // set while the argument line of J or R is being typed
+static char lineCmd = 0;        // set while a multi-byte command line is being typed
 
 static void scram() {
   stopAllAxes();
@@ -339,7 +458,7 @@ static void beginLine(char cmd) {
   lineLastRx = millis();
 }
 
-// A byte that belongs to the J or R argument line being typed.
+// General multi byte long commands
 static void lineByte(char c) {
   lineLastRx = millis();
   if (c == CANCEL_BYTE) {
@@ -349,8 +468,15 @@ static void lineByte(char c) {
     lineBuf[lineLen] = 0;
     char cmd = lineCmd;
     lineCmd = 0;
-    if (cmd == JOG_BYTE) jogCommand(lineBuf);
-    else                 homeCommand(lineBuf);
+    switch (cmd) {
+      case JOG_BYTE:         jogCommand(lineBuf);        break;
+      case MOVE_BYTE:        manualMoveCommand(lineBuf); break;
+      case HOME_BYTE:        homeCommand(lineBuf);       break;
+      case CLAMP_BYTE:       clampCommand(lineBuf);      break;
+      case CLAMP_DEPTH_BYTE: clampDepthCommand(lineBuf); break;
+      case INFO_BYTE:        printInfo(lineBuf);         break;
+      default: break;
+    }
   } else if (lineLen < sizeof(lineBuf) - 1) {
     lineBuf[lineLen++] = c;
   }
@@ -366,10 +492,13 @@ static void command(char c) {
 
     // ---- 2. manual ----
     case HOME_BYTE:
-    case JOG_BYTE:   if (ready(c)) beginLine(c); break;
-    case ZERO_BYTE:  if (ready(c)) goZero(); break;
-    case INFO_BYTE:  printInfo(); break;
-    default: break;                                // newlines etc.
+    case CLAMP_BYTE:
+    case MOVE_BYTE:
+    case JOG_BYTE:
+    case CLAMP_DEPTH_BYTE: if (ready(c)) beginLine(c); break;
+    case ZERO_BYTE:        if (ready(c)) goZero(); break;
+    case INFO_BYTE:        beginLine(c); break;        // read-only: allowed even while moving
+    default: break;                                    // newlines etc.
   }
 }
 
@@ -420,6 +549,7 @@ void loop() {
   switch (task) {
     case TASK_SEQUENCE: serviceSequence(); break;
     case TASK_JOG:      serviceJog();      break;
+    case TASK_MOVE:     serviceMove();     break;
     case TASK_HOME:     serviceHome();     break;
     case TASK_GO_ZERO:  serviceGoZero();   break;
     default: break;

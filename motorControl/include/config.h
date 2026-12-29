@@ -33,7 +33,7 @@ const int8_t DIR_SIGN[5][2] = {
 
 
 // SERIAL COMMANDS. Capital letters only, all single bytes.
-// Commands taking arguments (J, R) are followed by the argument and Enter.
+// Commands taking arguments (J, M, R, F, V, I) are followed by the argument and Enter.
 //
 // 1. AUTOMATIC: run the tables in choreography.h
 const uint8_t START_BUTTON_PIN = 2;   // wired to GND, uses INPUT_PULLUP
@@ -43,14 +43,24 @@ const char    POST_BYTE  = 'Z';       // run POST_SEQUENCE (only at base)
 
 // 2. MANUAL: you drive the machine
 const char    HOME_BYTE  = 'R';       // R<D|B> + Enter: square opposing axes against their switches (only at 0)
+const char    CLAMP_BYTE = 'F';       // F<D|E|C> + Enter: move 1 axis to the switches, keep the other still (only at 0)
+const char    MOVE_BYTE  = 'M';       // M<axis><pos in mm> + Enter: move normally (position is remembered)
 const char    JOG_BYTE   = 'J';       // J<axis><motor><mm> + Enter: move without remembering (shifts zero)
-const char    STOP_BYTE  = 'X';       // scram: ramp down whatever is running, then stop
+const char    CLAMP_DEPTH_BYTE = 'V'; // V<mm> + Enter: set runtime clamp depth used by CLAMP_DEPTH rows (V + Enter reads it)
+const char    STOP_BYTE  = 0x18;      // Ctrl+X: scram, ramp down whatever is running, then stop
 const char    ZERO_BYTE  = 'C';       // go to 0 mm on every axis
-const char    INFO_BYTE  = 'I';       // print the position of every axis
-const char    CANCEL_BYTE = 0x18;     // Ctrl+X: scrap the J / R line being typed
+const char    INFO_BYTE  = 'I';       // I<P|S[0|1]> + Enter: print machine info (works even while moving)
+const char    INFO_POS_BYTE    = 'P'; // IP: print position of every axis
+const char    INFO_SWITCH_BYTE = 'S'; // IS / IS0 / IS1: print switch states (1 = closed, 0 = open)
+const char    CANCEL_BYTE = 'X';      // X: scrap the multi-byte command line being typed
+
+// Runtime clamp depth for { start, end, AXIS, CLAMP_DEPTH } rows in choreography.h.
+// Compile-time checks use the default value; 'V' changes it in RAM until reset.
+constexpr float CLAMP_DEPTH_DEFAULT_MM = -2.0f;
+constexpr float CLAMP_DEPTH_MAX_MM     = 20.0f; // reject typos like V-200
 
 // Uncomment to print every row of a running sequence as it starts, e.g. "A -> 270.0 mm in 7500 ms".
-// #define REPORT_MOVES
+#define REPORT_MOVES
 
 //      MECHANICAL CONFIG (all compile-time)
 constexpr float STEPS_PER_MM[5]   = { 13.333f, 13.333f, 13.333f, 13.333f, 13.333f };
@@ -101,7 +111,7 @@ static_assert(jogOk(0), "JOG_SPEED_MM_S exceeds MAX_SPEED_MM_S or the ISR step-r
 // spot where it ends becomes the new zero.
 #define HOME_E0_PIN       18       // switch on side 0
 #define HOME_E1_PIN       19       // switch on side 1
-#define HOME_DIR_E        (-1)     // sign of "E towards D"; swap if it runs away
-#define HOME_DIR_D        (1)      // sign of "D towards E" -- NOT TESTED ON THE MACHINE, check it with a short HOME_MAX_MM
+#define HOME_DIR_E        (-1)     // sign of "E towards D"
+#define HOME_DIR_D        (1)      // sign of "D towards E" 
 #define HOME_STEP_MM      0.2f     // increment between switch checks (= max overshoot)
 #define HOME_MAX_MM       200.0f   // per side: give up if its switch isn't found by then

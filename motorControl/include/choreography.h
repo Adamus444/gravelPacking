@@ -7,10 +7,13 @@
  *    at start_ms." Positions are ABSOLUTE (0 = power-up position). Times are
  *    ms from that sequence's own trigger. Speed is derived from distance and
  *    duration. Axes not mentioned hold position.
- *   A row   { start_ms, HOME_DE }   clamps E down onto D mid-sequence: E only,
- *   D stays (see doc/sequence_homing.md).
+ *   A row   { start_ms, CLAMP_D }   clamps D onto E mid-sequence: D only,
+ *   E stays (see doc/sequence_homing.md).
+ *   A row   { start_ms, end_ms, AXIS, CLAMP_DEPTH }   moves AXIS to the
+ *   runtime clamp depth (default CLAMP_DEPTH_DEFAULT_MM, changed via serial 'V').
 */
 #include <Arduino.h>
+#include "config.h"
 
 
 // Global time scale for ALL rows of ALL sequences.
@@ -21,29 +24,38 @@ static_assert(TIME_MULT > 0, "TIME_MULT must be > 0");
 
 
 constexpr uint32_t scaleMs(float t) { return (uint32_t)(t * TIME_MULT + 0.5f); }
-// HOME_NONE is internal: the "axis" of a HOME row (it belongs to no single axis).
+// HOME_NONE is internal: the "axis" of a CLAMP_D row (it belongs to no single axis).
 enum AxisId { A = 0, B = 1, C = 2, D = 3, E = 4, HOME_NONE = 5 };
 
-// HOME_DE: use in place of the target position to insert a homing step, e.g.
-//     { 7000, HOME_DE },
-// At that time E is jogged towards D until both switches close, with D held
-// still (the R command is different: there D moves too). The zero of E shifts
-// to that point. No end time and no position:
-// the duration depends on where the switches are. See doc/sequence_homing.md.
-struct HomeTag {};
-constexpr HomeTag HOME_DE = {};
+// CLAMP_D: use in place of the target position to insert a clamp step, e.g.
+//     { 6000, CLAMP_D },
+// At that time D is jogged towards E until both switches close, with E held
+// still (the R command is different: there both D and E move). The zero of D
+// shifts to that point. No end time and no position: the duration depends on
+// where the switches are. See doc/sequence_homing.md.
+struct ClampTag {};
+constexpr ClampTag CLAMP_D = {};
+
+// CLAMP_DEPTH: use in place of a fixed target position (e.g. -2) so you can
+// change how far the axis pushes past 0 over serial with 'V<mm>' + Enter.
+// Compile-time checks use CLAMP_DEPTH_DEFAULT_MM from config.h.
+struct ClampDepthTag {};
+constexpr ClampDepthTag CLAMP_DEPTH = {};
 
 struct Move {
-  uint32_t start_ms;   // motion begins, ms after this sequence's trigger (already scaled)
-  uint32_t end_ms;     // motion ends (axis is at pos_mm), ms after trigger (already scaled)
+  uint32_t start_ms;        // motion begins, ms after this sequence's trigger (already scaled)
+  uint32_t end_ms;          // motion ends (axis is at pos_mm), ms after trigger (already scaled)
   AxisId   axis;
-  float    pos_mm;     // ABSOLUTE target position, 0 = power-up position
-  bool     is_home;    // HOME row: start_ms is when homing begins; end_ms/pos_mm unused
+  float    pos_mm;          // ABSOLUTE target position, 0 = power-up position
+  bool     is_home;         // CLAMP_D row: start_ms is when clamping begins; end_ms/pos_mm unused
+  bool     use_clamp_depth; // true: use runtime clampDepthMm instead of pos_mm
 
   constexpr Move(float start, float end, AxisId a, float pos)
-    : start_ms(scaleMs(start)), end_ms(scaleMs(end)), axis(a), pos_mm(pos), is_home(false) {}
-  constexpr Move(float start, HomeTag)
-    : start_ms(scaleMs(start)), end_ms(scaleMs(start)), axis(HOME_NONE), pos_mm(0), is_home(true) {}
+    : start_ms(scaleMs(start)), end_ms(scaleMs(end)), axis(a), pos_mm(pos), is_home(false), use_clamp_depth(false) {}
+  constexpr Move(float start, ClampTag)
+    : start_ms(scaleMs(start)), end_ms(scaleMs(start)), axis(HOME_NONE), pos_mm(0), is_home(true), use_clamp_depth(false) {}
+  constexpr Move(float start, float end, AxisId a, ClampDepthTag)
+    : start_ms(scaleMs(start)), end_ms(scaleMs(end)), axis(a), pos_mm(CLAMP_DEPTH_DEFAULT_MM), is_home(false), use_clamp_depth(true) {}
 };
 constexpr float BASE = 40;
 
@@ -68,8 +80,8 @@ constexpr Move MAIN_SEQUENCE[] = {
 
     { 5000, 6000, D, 0},
     { 5000, 6000, E, 0},
-    { 6000, HOME_DE},
-    // { 6000, 7000, D, -2},
+    { 6000, CLAMP_D },
+    { 6500, 7000, D, CLAMP_DEPTH },
 
 
     { 14000, 15000, D, BASE},

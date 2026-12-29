@@ -119,5 +119,26 @@
     scram (stopAllAxes), C go to 0, I position info (axisPositionMm),
     Ctrl+X cancels a typed J/R line, REPORT_MOVES; capital letters only.
 
- No AccelStepper/MultiStepper dependency - self-contained beyond avr/io.h,
- which Arduino.h already pulls in.
+  No AccelStepper/MultiStepper dependency - self-contained beyond avr/io.h,
+  which Arduino.h already pulls in.
+
+ ---------------------------------------------------------------------
+ UPDATE (28.12.2026) -- CLAMP (F), MOVE (M), INFO (I), CLAMP_DEPTH (V)
+ ---------------------------------------------------------------------
+  - STOP and CANCEL swapped: Ctrl+X (0x18) is now scram (stops running
+    motion safely). Plain 'X' cancels a multi-byte command line you are
+    still typing.
+  - F<D|E|C> (clamp): moves only one axis toward the switches while the
+    other stays still (preferred over R so motors do not collide).
+  - HOME_DE in choreography.h is now CLAMP_D (clamps D onto E).
+  - CLAMP_DEPTH in choreography.h lets a row (e.g. { 6500, 7000, D,
+    CLAMP_DEPTH }) take its target mm from RAM. Change it over serial
+    with V<mm> + Enter (or V + Enter to read it). Resets to
+    CLAMP_DEPTH_DEFAULT_MM on reboot.
+  - M<axis><mm> + Enter: normal move where the position is remembered
+    (unlike J, which shifts zero).
+  - I is now multi-byte: IP prints axis positions, IS prints both
+    switches, IS0 / IS1 prints one switch. Letters are set in config.h.
+  - Previous doc versions are saved in doc/backup/.
+  - Full byte list: doc/serial_commands.md. Clamping details:
+    doc/sequence_homing.md.
