@@ -47,11 +47,13 @@ const char    CLAMP_BYTE = 'F';       // F<D|E|C> + Enter: move 1 axis to the sw
 const char    MOVE_BYTE  = 'M';       // M<axis><pos in mm> + Enter: move normally (position is remembered)
 const char    JOG_BYTE   = 'J';       // J<axis><motor><mm> + Enter: move without remembering (shifts zero)
 const char    CLAMP_DEPTH_BYTE = 'V'; // V<mm> + Enter: set runtime clamp depth used by CLAMP_DEPTH rows (V + Enter reads it)
-const char    STOP_BYTE  = 0x18;      // Ctrl+X: scram, ramp down whatever is running, then stop
 const char    ZERO_BYTE  = 'C';       // go to 0 mm on every axis
+const char    STOP_BYTE  = 0x18;      // Ctrl+X: scram, ramp down whatever is running, then stop
+
 const char    INFO_BYTE  = 'I';       // I<P|S[0|1]> + Enter: print machine info (works even while moving)
 const char    INFO_POS_BYTE    = 'P'; // IP: print position of every axis
 const char    INFO_SWITCH_BYTE = 'S'; // IS / IS0 / IS1: print switch states (1 = closed, 0 = open)
+
 const char    CANCEL_BYTE = 'X';      // X: scrap the multi-byte command line being typed
 
 // Runtime clamp depth for { start, end, AXIS, CLAMP_DEPTH } rows in choreography.h.
